@@ -1,0 +1,181 @@
+name: NOA build
+
+# NOA System: build this core for windows-x64, linux-x64 and macos-arm64
+# from the given source commits (microom/RetroPiFreak issue #941).
+# Each build is uploaded as an Actions artifact with a BUILDINFO.txt.
+# No release is made here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_refs:
+        description: "Source commits to build (full 40-hex SHAs, separated by spaces)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      refs: ${{ steps.refs.outputs.refs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: refs
+        env:
+          SOURCE_REFS: ${{ inputs.source_refs }}
+        run: |
+          set -eu
+          json='['
+          sep=''
+          for r in $SOURCE_REFS; do
+            case "$r" in
+              *[!0-9a-f]*) echo "not a lowercase hex SHA: $r" >&2; exit 1 ;;
+            esac
+            [ "${#r}" -eq 40 ] || { echo "not 40 hex digits: $r" >&2; exit 1; }
+            git cat-file -e "$r^{commit}" || { echo "commit not in this repository: $r" >&2; exit 1; }
+            json="$json$sep\"$r\""
+            sep=','
+          done
+          [ -n "$sep" ] || { echo "no source_refs" >&2; exit 1; }
+          echo "refs=$json]" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.plan.outputs.refs) }}
+        os: [windows-x64, linux-x64, macos-arm64]
+        include:
+          - os: windows-x64
+            runner: ubuntu-24.04
+            file: nestopia_libretro.dll
+          - os: linux-x64
+            runner: ubuntu-24.04
+            file: nestopia_libretro.so
+          - os: macos-arm64
+            runner: macos-15
+            file: nestopia_libretro.dylib
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: src
+          persist-credentials: false
+
+      - name: Install the MinGW cross compiler
+        if: matrix.os == 'windows-x64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+
+      # Use Xcode 16.0 (macOS SDK 15.0), the SDK of the current NOA package.
+      - name: Select Xcode 16.0
+        if: matrix.os == 'macos-arm64'
+        run: |
+          set -eu
+          ls -d /Applications/Xcode_*.app
+          test -d /Applications/Xcode_16.0.app || { echo "Xcode 16.0 is not on this runner" >&2; exit 1; }
+          echo "DEVELOPER_DIR=/Applications/Xcode_16.0.app/Contents/Developer" >> "$GITHUB_ENV"
+
+      # The libretro Makefile and the built core are in libretro/.
+      - name: Build
+        working-directory: src/libretro
+        env:
+          OS_ID: ${{ matrix.os }}
+          FILE: ${{ matrix.file }}
+        run: |
+          set -eux
+          case "$OS_ID" in
+            windows-x64)
+              # The Makefile appends to LDFLAGS (+=), so pass the extra flag
+              # through the environment, not as a make argument.
+              LDFLAGS=-Wl,--no-insert-timestamp make -j"$(nproc)" platform=win64 LTO= CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++
+              x86_64-w64-mingw32-strip --strip-unneeded "$FILE"
+              ;;
+            linux-x64)
+              make -j"$(nproc)" platform=unix
+              ;;
+            macos-arm64)
+              make -j"$(sysctl -n hw.ncpu)" platform=osx arch=arm CROSS_COMPILE=1 \
+                LIBRETRO_APPLE_PLATFORM=arm64-apple-macos10.15 \
+                LIBRETRO_APPLE_ISYSROOT="$(xcrun --sdk macosx --show-sdk-path)"
+              ;;
+          esac
+          test -f "$FILE"
+
+      - name: Check and record
+        id: rec
+        working-directory: src/libretro
+        env:
+          OS_ID: ${{ matrix.os }}
+          FILE: ${{ matrix.file }}
+          SOURCE_REF: ${{ matrix.ref }}
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+          head=$(git rev-parse HEAD)
+          [ "$head" = "$SOURCE_REF" ] || { echo "checked out $head, not $SOURCE_REF" >&2; exit 1; }
+          out="$GITHUB_WORKSPACE/out"
+          mkdir -p "$out"
+          cp "$FILE" "$out/"
+          info="$out/BUILDINFO.txt"
+          {
+            echo "source_commit: $head"
+            echo "workflow_commit: $WORKFLOW_SHA"
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT)"
+            echo "platform: $OS_ID"
+            echo "runner_image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            echo "file: $FILE"
+            echo "bytes: $(wc -c < "$FILE" | tr -d ' ')"
+            echo "sha256: $(sha256 "$FILE")"
+          } > "$info"
+          case "$OS_ID" in
+            windows-x64)
+              imports=$(x86_64-w64-mingw32-objdump -p "$FILE" | sed -n 's/^[[:space:]]*DLL Name: //p' | LC_ALL=C sort | tr '\n' ' ')
+              {
+                echo "make: LDFLAGS=-Wl,--no-insert-timestamp make platform=win64 LTO= CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++; x86_64-w64-mingw32-strip --strip-unneeded"
+                echo "compiler: $(x86_64-w64-mingw32-gcc --version | head -n1)"
+                echo "dll_imports: $imports"
+              } >> "$info"
+              [ "$imports" = "KERNEL32.dll msvcrt.dll " ] || { cat "$info"; echo "unexpected DLL imports: $imports" >&2; exit 1; }
+              ;;
+            linux-x64)
+              {
+                echo "make: make platform=unix"
+                echo "compiler: $(gcc --version | head -n1)"
+                echo "needed: $(readelf -d "$FILE" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')"
+                echo "max_glibc: $(objdump -T "$FILE" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)"
+              } >> "$info"
+              ;;
+            macos-arm64)
+              {
+                echo "make: make platform=osx arch=arm CROSS_COMPILE=1 LIBRETRO_APPLE_PLATFORM=arm64-apple-macos10.15 LIBRETRO_APPLE_ISYSROOT=<macosx sdk>"
+                echo "compiler: $(clang --version | head -n1)"
+                echo "xcode: $(xcodebuild -version | tr '\n' ' ')"
+                echo "sdk: $(xcrun --sdk macosx --show-sdk-version)"
+                echo "lipo: $(lipo -info "$FILE")"
+                echo "minos: $(otool -l "$FILE" | awk '/LC_BUILD_VERSION/ {f=1} f && /minos/ {print $2; exit}')"
+                echo "linked: $(otool -L "$FILE" | tail -n +2 | awk '{print $1}' | tr '\n' ' ')"
+                echo "codesign: $(codesign -dv "$FILE" 2>&1 | grep -E '^(Signature|CodeDirectory)' | tr '\n' ' ')"
+              } >> "$info"
+              lipo -info "$FILE" | grep -q arm64 || { echo "not arm64" >&2; exit 1; }
+              ;;
+          esac
+          cat "$info"
+          echo "short=${SOURCE_REF:0:12}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nestopia-${{ matrix.os }}-${{ steps.rec.outputs.short }}
+          path: out/
+          if-no-files-found: error
